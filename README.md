@@ -42,12 +42,12 @@ sudo ./install.sh --all        # 确认无误后实际执行
 | 编号 | 脚本 | 问题 | 根因 | 方案 |
 |---|---|---|---|---|
 | **10** | `fixes/10-avs-sound.sh` | 内置扬声器无声 | Debian 内核未编译 `CONFIG_SND_SOC_INTEL_AVS_MACH_MAX98357A` | 只编译该机器驱动为外部模块 |
-| **20** | `fixes/20-hibernate-fan.sh` | 休眠后死机 + **风扇满速狂转** | coreboot 的 ACPI `_S4` 恢复流程有缺陷 | 休眠改走 `shutdown` 模式，绕开固件 S4 |
+| **20** | `fixes/20-hibernate-fan.sh` | 休眠后死机 + **风扇满速狂转** | ①coreboot 的 ACPI `_S4` 有缺陷 ②swap 小于镜像上限 | `HibernateMode=shutdown` 绕开 S4，并自动准备足够大的 swap 区（必要时建 swapfile） |
 | **30** | `fixes/30-da7219-headphone.sh` | 重启后耳机输出失效 | WirePlumber 的 `available ~= "no"` 检查导致 profile 回退成纯输入 | 加 `device.profile.priority.rules` 兜底 |
 | **40** | `fixes/40-sdcard-automount.sh` | SD 卡每次开机需手动挂载 | 未写入 fstab | 写 fstab（用 UUID，带 `nofail` 防止卡启动） |
 | **50** | `fixes/50-smartd.sh` | `smartmontools.service` 开机必失败 | 本机无可监控的 SMART 设备（eMMC 不支持、USB 读卡器不支持 SAT） | 禁用服务，消除假警报 |
 | **60** | `fixes/60-discover-kns-crash.sh` | Discover 一打开就闪退 | KNS 后端批量失效触发 PackageKit 结果流 use-after-free | `dpkg-divert` 停用 KNS 后端，保留其他后端 |
-| **70** | `fixes/70-sleep-safety.sh` | 合盖只关屏，电池被耗光 | `LidAction=64` + `CriticalPowerAction=HybridSleep`，且本机休眠不可用 | 合盖=S3 睡眠，低电量=干净关机 |
+| **70** | `fixes/70-sleep-safety.sh` | 合盖只关屏 / 合盖睡死，电池被耗光 | `LidAction=64` + `CriticalPowerAction=HybridSleep`，且 S3 唤醒不可靠 | 合盖=**休眠**（真正断电），低电量=干净关机 |
 
 ---
 
@@ -80,44 +80,75 @@ Akali360 的扬声器走 **AVS DSP + MAX98357A I²S 功放**，缺这个 board d
 
 ### 20 · 休眠死机 + 风扇狂转（**本仓库的核心修复**）
 
-**症状**：KDE 里点"休眠"，屏幕黑掉但不关机，**风扇满速狂转**，只能长按电源键强制断电。
+**症状**：KDE 里点"休眠"或合盖后，屏幕黑掉但不关机，**风扇持续狂转**，只能长按电源键强制断电；
+重启后桌面应用全部丢失。
 
-> **风扇狂转不是独立的风扇驱动问题**，而是"固件失联"的表象——见下。
+> **风扇狂转不是风扇驱动问题**，而是"固件失联 / 休眠写盘失败"的表象——见下。
 
-**根因**：这是**固件层**的 ACPI S4 缺陷，不是 Linux 电源管理的问题。
+**根因有两层，缺一不可：**
+
+**① 固件层的 ACPI S4 缺陷**（不是 Linux 电源管理的问题）
 
 - `/sys/power/disk` 默认为 `[platform]`
 - 内核写完休眠镜像后，把控制权交给固件执行 `_S4`（Suspend-To-Disk）恢复流程
 - coreboot 的 `_S4` 交接流程不完整 → SoC 挂死
 - EC 检测不到系统状态 → 退化为"风扇全速 + 不关机"
 
-**方案**：绕开固件 S4，改用内核 **shutdown 模式**写盘休眠：
+**② swap 放不下休眠镜像**
+
+休眠只往 **`resume=` 指定的那一个 swap 区**写镜像，要求它有足够空闲：
 
 ```
-HibernateMode=shutdown
+镜像上限 = /sys/power/image_size   (默认约内存的 40%，本机 3.0 G)
+下限     = 当前可换出的匿名页 (AnonPages + Shmem)
 ```
 
-流程变为：内核把内存镜像写入 swap → 直接关机 → 下次按电源键开机 →
-initramfs 的 resume 脚本从 swap 读回镜像继续运行。**全程不经过固件 S4。**
+本机 swap 分区只有 2.9 G，比镜像上限还小 → 写盘阶段失败 → 内核放弃休眠又醒回来，
+屏幕黑着、风扇继续转。历史 journal 里 `PM: Image loading done` 出现 **0 次**，
+原因就是这个。
 
-同时给 GRUB 加 `resume=UUID=<swap>` 让内核知道从哪块盘恢复。
+**方案**：
+
+1. 绕开固件 S4，改用内核 **shutdown 模式**写盘休眠：
+
+   ```
+   HibernateMode=shutdown
+   ```
+
+   流程变为：内核把内存镜像写入 swap → **直接断电关机** → 下次按电源键开机 →
+   initramfs 的 resume 脚本从 swap 读回镜像继续运行。**全程不经过固件 S4。**
+
+2. 自动保证 swap 够大。脚本会：
+
+   - 扫描已激活的 swap 区，优先级高且容量 ≥ 需求的直接使用；
+   - 都不够时，在根文件系统上建一个 swap 文件（默认 `/swapfile.img`，
+     容量按镜像上限 +10% 取整到 512 M），写进 `/etc/fstab`（`pri=100`）；
+   - 按目标类型写 GRUB 参数：
+     - 块设备：`resume=UUID=<swap 的 UUID>`
+     - swap 文件：`resume=UUID=<文件所在文件系统的 UUID>` + `resume_offset=<首块物理块号>`
+   - 同步 `/etc/initramfs-tools/conf.d/resume`，并重建 grub / initramfs。
+
+> **swap 文件为什么能用、`resume_offset` 是什么**
+>
+> 内核明确允许休眠镜像放在 swap 文件里，**不要求物理连续**
+> （`Documentation/power/swsusp-and-swap-files.rst`）。镜像头写在 swap 文件第一页，
+> 所以 `resume=` 指向"文件所在的文件系统"，`resume_offset=` 给该文件第一个 extent
+> 的物理块号（4 K 页，与 `filefrag -v` 的 `physical_offset` 同单位）。
+> 内核用 swap 区的 extent 表把镜像页映射到真实磁盘扇区，38 个 extents 也没问题。
 
 > ### ⚠️ 行为变化（有意为之）
 > 休眠后机器会**完全关机**，而非保持通电待恢复。恢复方式：**按电源键开机**，
 > 自动恢复桌面和应用。相比"挂死 + 风扇狂转"，关机重启是可控的。
 >
-> 验证方法：`sudo systemctl hibernate` → 等完全断电（风扇停转）→ 按电源键开机 →
-> 确认窗口都还在。
-
-> ### ⚠️ 重要更正（2026-11）
-> 后续排查发现：**本机休眠从未真正成功过**——全部 journal 历史里
-> `PM: Image loading done` 出现 **0 次**。原因不是 S4，而是 **swap 太小**：
-> 镜像需要 ≈`AnonPages + Shmem`，本机约 3.7 G，而 swap 只有 2.9 G，写盘阶段
-> 就会失败并以"黑屏卡住 / 长时间假死"收场。
+> **改动重启后才生效**。重启后先确认内核拿到了 resume 目标：
 >
-> 因此 **70 号修复不再把任何动作指向 hibernate**：合盖走 S3 睡眠。
-> 若你愿意离线缩小根 LV、把 swap 扩到 5 G 以上，再重新评估休眠。
-> 详见下文「70 · 合盖只关屏 / 低电量不保护」。
+> ```bash
+> cat /sys/power/resume /sys/power/resume_offset
+> ```
+>
+> 然后验证：`sudo systemctl hibernate` → 等完全断电（风扇停转）→ 按电源键开机 →
+> 确认窗口都还在（`sudo journalctl -k -b 0 | grep -i 'image loading'`）。
+
 
 ### 30 · 耳机输出重启后失效（DA7219 profile 回退）
 
@@ -219,11 +250,12 @@ sudo bash fixes/60-discover-kns-crash.sh --test     # 连续启动 5 次验证
 sudo bash fixes/60-discover-kns-crash.sh --restore  # 撤销
 ```
 
-### 70 · 合盖只关屏 / 低电量不保护（电池被耗光）
+### 70 · 合盖只关屏 / 合盖睡死，低电量不保护（电池被耗光）
 
 **症状**：合上盖子屏幕熄灭，以为机器睡了；几小时后回来机器已经没电关机，
 桌面和会话全部丢失。`sudo journalctl -b -1` 里**找不到任何** `PM: suspend entry`、
 `PM: hibernation entry` 或 `PM: Image loading` ——说明根本没睡，是硬断电。
+另一种表现是：合盖后风扇一直在转、屏幕不亮，机器实际上从未真正断电。
 
 **根因**（三处叠加）：
 
@@ -231,27 +263,31 @@ sudo bash fixes/60-discover-kns-crash.sh --restore  # 撤销
    只关背光，CPU 和无线网卡继续满负荷跑。
 2. UPower `CriticalPowerAction=HybridSleep`、`PercentageAction=2.0`——
    电量常常在 3% 停十几分钟后直接掉电，2% 根本来不及触发。
-3. 本机休眠实际不可用：镜像大小 ≈ `AnonPages + Shmem` ≈ 3.7 G，swap 只有
-   2.9 G，写盘阶段必失败（表现为黑屏假死，甚至挂 20 多分钟后回滚）。
+3. 本机的 S3 唤醒链路不可靠（Chromebook + coreboot 的 EC/触摸板常常叫不醒），
+   而休眠又因为 swap 太小写不下去（见 20 号）——两条路都走不通。
 
 **方案**：
 
 | 场景 | 动作 |
 |---|---|
-| AC / 电池 合盖 | Sleep（S3 `deep`），开盖即恢复 |
-| 低电量 合盖 | Shutdown（干净卸载，避免在 S3 里被 EC 硬断电） |
+| AC / 电池 合盖 | **Hibernate（休眠）**，写完镜像真正断电、风扇停转 |
+| 低电量 合盖 | Shutdown（干净卸载，避免镜像写到一半电池先没电） |
 | UPower 10% / 7% | `PowerOff`（清醒时到点干净关机） |
-| 登录界面合盖（无 PowerDevil） | logind 兜底 `HandleLidSwitch=suspend` |
+| 登录界面合盖（无 PowerDevil） | logind 兜底 `HandleLidSwitch=hibernate` |
 
 ```bash
-sudo bash fixes/70-sleep-safety.sh --dry-run   # 预览
-sudo bash fixes/70-sleep-safety.sh            # 应用
-sudo bash fixes/70-sleep-safety.sh --restore  # 回到修改前
+sudo bash fixes/20-hibernate-fan.sh --dry-run   # 先确认休眠可用
+sudo bash fixes/20-hibernate-fan.sh             # 准备 swap + resume 参数
+sudo bash fixes/70-sleep-safety.sh --dry-run    # 预览
+sudo bash fixes/70-sleep-safety.sh             # 应用合盖=休眠
+sudo bash fixes/70-sleep-safety.sh --restore   # 回到修改前
 ```
 
-> 想真正用上休眠，需要先让 swap 大于 `AnonPages + Shmem`（本机需 4 G 以上，
-> 建议 5 G）。当前根 LV 没有空闲空间（`VFree=0`），要在 U 盘启动下离线缩小
-> 根分区，脚本不会自动做这件事。
+> 70 会先检查休眠是否就绪（`HibernateMode=shutdown`、GRUB `resume=`、
+> initramfs `RESUME=`、以及至少一块放得下镜像的 swap 区）。
+> **不满足时会退回 S3 并明确警告**，不会把合盖指向一个注定失败的休眠。
+> 所以顺序是：先 20，再 70，然后**重启一次**让新的 `resume=` 生效。
+
 
 ---
 
@@ -266,7 +302,7 @@ sudo ./install.sh --rollback 20    # 查看某项改动了哪些文件及回滚�
 | 编号 | 改动的文件 |
 |---|---|
 | 10 | `/lib/modules/<ver>/.../snd-soc-avs-max98357a.ko`、`/etc/modules-load.d/avs-max98357a.conf` |
-| 20 | `/etc/systemd/sleep.conf.d/hibernate.conf`、`/etc/default/grub`、`/etc/initramfs-tools/conf.d/resume` |
+| 20 | `/etc/systemd/sleep.conf.d/hibernate.conf`、`/etc/default/grub`、`/etc/initramfs-tools/conf.d/resume`、`/etc/fstab`（可能）、`/swapfile.img`（可能新建）、`/usr/lib/systemd/system-sleep/50-akali-hibernate-prep`、`/usr/local/sbin/akali-hibernate-retry`、`/etc/systemd/system/systemd-hibernate.service.d/50-akali-retry.conf` |
 | 30 | `/etc/wireplumber/wireplumber.conf.d/50-avs-da7219-profile.conf` |
 | 40 | `/etc/fstab` |
 | 50 | `smartmontools.service` 启用状态（无文件改动） |
@@ -292,8 +328,9 @@ sudo ./install.sh --rollback 20    # 查看某项改动了哪些文件及回滚�
 
 见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。常见入口：
 
-- 合盖后机器没睡 / 电池被耗光 → `sudo bash fixes/70-sleep-safety.sh`（合盖走 S3）
-- 休眠黑屏假死 → 本机 swap 装不下镜像，见 [70 章节](docs/TROUBLESHOOTING.md#70--合盖--低电量)
+- 合盖后机器没睡 / 电池被耗光 → `sudo bash fixes/20-hibernate-fan.sh && sudo bash fixes/70-sleep-safety.sh`（合盖走休眠）
+- 休眠黑屏假死 / 风扇不停 → 先看 swap 是否放得下镜像，见 [20 章节](docs/TROUBLESHOOTING.md#20--休眠--风扇狂转)
+- 重启后没有自动恢复会话 → 检查 `cat /sys/power/resume /sys/power/resume_offset` 与 `resume_offset` 是否过期
 - 内核升级后扬声器又没声了 → `sudo ./install.sh --only 10`
 - HDMI 音频异常 → 缺 `hda-8086280b-tplg.bin`，但驱动有内置 fallback，通常无需处理
 

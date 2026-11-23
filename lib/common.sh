@@ -31,6 +31,8 @@ require_root() {
 # ---------- 干跑 ----------
 # 用法: if is_dry_run; then log "将执行 ..."; else 真正执行; fi
 DRY_RUN=0
+# 引导相关文件是否被改动 (供调用方决定要不要重建 grub/initramfs)
+BOOT_DIRTY=0
 is_dry_run() { [ "$DRY_RUN" -eq 1 ]; }
 
 # 写文件 (自动备份 + 支持干跑)
@@ -49,10 +51,17 @@ write_file() {
     cp -p "$target" "$bak"
     log "已备份 $target -> ${bak##*/}"
   fi
+  local changed=1
+  if [ -f "$target" ] && cmp -s "$tmp" "$target"; then changed=0; fi
   mkdir -p "$(dirname "$target")"
   cat "$tmp" > "$target"
   rm -f "$tmp"
-  ok "写入 $target"
+  if [ "$changed" -eq 1 ]; then
+    BOOT_DIRTY=1
+    ok "写入 $target"
+  else
+    ok "内容已是最新: $target"
+  fi
 }
 
 # 幂等: 若目标内容与期望一致则跳过
@@ -86,6 +95,27 @@ ensure_line() {
   ok "已添加: $line"
 }
 
+# 从 GRUB_CMDLINE_LINUX 里删除某个参数 (自动去重)
+# remove_kernel_param <参数名>   例如 resume_offset
+remove_kernel_param() {
+  local key="$1"
+  local file=/etc/default/grub
+  [ -f "$file" ] || return 0
+  local current new
+  current=$(grep -E '^GRUB_CMDLINE_LINUX=' "$file" | sed -n '1p' | sed -E 's/^GRUB_CMDLINE_LINUX="(.*)"$/\1/')
+  echo " $current " | grep -q " ${key}=" || { ok "内核参数本就不存在: ${key}"; return 0; }
+  new=$(echo "$current" | tr ' ' '\n' | grep -v "^${key}=" | tr '\n' ' ' | sed 's/ *$//')
+  if is_dry_run; then
+    log "[dry-run] GRUB_CMDLINE_LINUX 将变为: \"$new\""
+    return 0
+  fi
+  local bak="${file}.bak.$(date +%Y%m%d-%H%M%S)"
+  cp -p "$file" "$bak"; log "已备份 ${bak##*/}"
+  sed -i "s|^GRUB_CMDLINE_LINUX=\".*\"|GRUB_CMDLINE_LINUX=\"${new}\"|" "$file"
+  BOOT_DIRTY=1
+  ok "已移除内核参数 ${key}"
+}
+
 # 从 GRUB_CMDLINE_LINUX 里确保某参数存在 (自动去重)
 # ensure_kernel_param <参数名> <值>   例如 resume UUID=xxx
 ensure_kernel_param() {
@@ -110,6 +140,7 @@ ensure_kernel_param() {
   local bak="${file}.bak.$(date +%Y%m%d-%H%M%S)"
   cp -p "$file" "$bak"; log "已备份 ${bak##*/}"
   sed -i "s|^GRUB_CMDLINE_LINUX=\".*\"|GRUB_CMDLINE_LINUX=\"${new}\"|" "$file"
+  BOOT_DIRTY=1
   ok "已设置 ${key}=${val}"
 }
 
@@ -138,6 +169,47 @@ detect_swap_uuid() {
 current_grub_resume() {
   [ -f /boot/grub/grub.cfg ] || return 1
   grep -oE 'resume=UUID=[0-9a-f-]+' /boot/grub/grub.cfg 2>/dev/null | sed -n '1p' | cut -d= -f3
+}
+
+# ---------- 休眠 / swap ----------
+# 列出已激活的 swap 区, 每行: 路径|类型|大小kB|优先级
+# 类型: partition (块设备) / file (swap 文件)
+swap_area_list() {
+  awk 'NR > 1 { printf "%s|%s|%s|%s\n", $1, $2, $3, $5 }' /proc/swaps 2>/dev/null
+}
+
+# 内核允许的休眠镜像上限 (字节)
+hibernate_image_size() {
+  cat /sys/power/image_size 2>/dev/null || echo 0
+}
+
+# 休眠所需的 swap 容量 (kB)
+# 依据: 镜像上限 (/sys/power/image_size) 再留 10% 余量,
+#       且不小于当前可换出的匿名页 (AnonPages+Shmem); 下限 1G。
+hibernate_need_kb() {
+  local img anon need
+  img=$(hibernate_image_size)
+  anon=$(awk '/^AnonPages:/{a=$2} /^Shmem:/{s=$2} END{print a+s+0}' /proc/meminfo 2>/dev/null)
+  need=$(( ${img:-0} / 1024 * 11 / 10 ))
+  [ "$need" -ge 1048576 ] || need=1048576
+  [ "$need" -ge "${anon:-0}" ] || need=${anon:-0}
+  echo "$need"
+}
+
+# 某个路径所在文件系统的 UUID
+fs_uuid_of() {
+  local src
+  src=$(findmnt -no SOURCE --target "$1" 2>/dev/null) || return 1
+  [ -n "$src" ] || return 1
+  blkid -s UUID -o value "$src" 2>/dev/null
+}
+
+# swap 文件第一个 extent 的物理块号 (4K 页; 与内核 resume_offset 同单位)
+file_first_extent() {
+  local f="$1" v
+  v=$(filefrag -v "$f" 2>/dev/null | awk '/^ *[0-9]+:/{print $4; exit}')
+  case "$v" in *..*) v=${v%%..*} ;; esac
+  echo "$v"
 }
 
 # 判断系统是否为本机型 (Google Akali360 / Acer Spin 13)

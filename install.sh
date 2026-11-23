@@ -22,12 +22,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ALL_FIXES=(
   "10:avs-sound:扬声器无声 (MAX98357A 驱动缺失)"
-  "20:hibernate-fan:休眠死机/风扇狂转 (coreboot S4 缺陷)"
+  "20:hibernate-fan:休眠死机/风扇狂转 (S4 缺陷 + swap 过小)"
   "30:da7219-headphone:重启后耳机输出失效 (profile 回退)"
   "40:sdcard-automount:SD 卡开机自动挂载"
   "50:smartd:smartmontools 开机报错 (无 SMART 设备)"
   "60:discover-kns:Discover 一打开就闪退 (KNS 后端竞态)"
-  "70:sleep-safety:合盖只关屏/低电量不保护 (电池耗尽)"
+  "70:sleep-safety:合盖不睡/睡死/低电量不保护 (电池耗尽)"
 )
 
 # 与 fixes/60-discover-kns-crash.sh 保持一致: 以 dpkg 文件清单为准
@@ -94,7 +94,11 @@ show_status() {
   if [ -f /etc/systemd/sleep.conf.d/hibernate.conf ] \
      && grep -q "^HibernateMode=shutdown" /etc/systemd/sleep.conf.d/hibernate.conf; then
     if grep -q "resume=UUID=" /etc/default/grub 2>/dev/null; then
-      s="✓ 已修复 (shutdown + resume)"; c=$C_GRN
+      if grep -q "resume_offset=" /etc/default/grub 2>/dev/null; then
+        s="✓ 已修复 (shutdown + resume, swap 文件休眠)"; c=$C_GRN
+      else
+        s="✓ 已修复 (shutdown + resume)"; c=$C_GRN
+      fi
     else
       s="△ 已设 shutdown 但缺 resume 参数"; c=$C_YLW
     fi
@@ -157,19 +161,26 @@ show_status() {
   printf '  %-4s %-22s %b%s%b\n' "60" "discover-kns" "$c" "$s" "$C_RESET"
 
   # 70 合盖 / 低电量
+  # 用 sudo 时 kreadconfig6 默认读 /root 的配置, 必须切回真实用户
+  PD_USER="${SUDO_USER:-$USER}"
+  PD_HOME=$(getent passwd "$PD_USER" 2>/dev/null | cut -d: -f6 || true)
+  pd_read() { # pd_read <group> <key>
+    sudo -u "$PD_USER" env HOME="$PD_HOME" \
+      kreadconfig6 --file powerdevilrc --group "$1" --group SuspendAndShutdown --key "$2" 2>/dev/null
+  }
   lid_ok=0
   if command -v kreadconfig6 >/dev/null 2>&1 \
-     && [ "$(kreadconfig6 --file powerdevilrc --group AC --group SuspendAndShutdown --key LidAction 2>/dev/null)" = "1" ] \
-     && [ "$(kreadconfig6 --file powerdevilrc --group Battery --group SuspendAndShutdown --key LidAction 2>/dev/null)" = "1" ] \
-     && [ "$(kreadconfig6 --file powerdevilrc --group LowBattery --group SuspendAndShutdown --key LidAction 2>/dev/null)" = "8" ]; then
+     && [ "$(pd_read AC LidAction)" = "2" ] \
+     && [ "$(pd_read Battery LidAction)" = "2" ] \
+     && [ "$(pd_read LowBattery LidAction)" = "8" ]; then
     lid_ok=1
   fi
   up_ok=0
   grep -q '^CriticalPowerAction=PowerOff$' /etc/UPower/UPower.conf 2>/dev/null && up_ok=1
   lg_ok=0
-  grep -q '^HandleLidSwitch=suspend$' /etc/systemd/logind.conf.d/10-lid-sleep.conf 2>/dev/null && lg_ok=1
+  grep -q '^HandleLidSwitch=hibernate$' /etc/systemd/logind.conf.d/10-lid-sleep.conf 2>/dev/null && lg_ok=1
   if [ "$lid_ok" -eq 1 ] && [ "$up_ok" -eq 1 ] && [ "$lg_ok" -eq 1 ]; then
-    s="✓ 已修复 (合盖=S3, 低电量=关机)"; c=$C_GRN
+    s="✓ 已修复 (合盖=休眠, 低电量=关机)"; c=$C_GRN
   elif [ "$lid_ok" -eq 1 ] || [ "$up_ok" -eq 1 ] || [ "$lg_ok" -eq 1 ]; then
     s="△ 部分生效 (合盖=$lid_ok UPower=$up_ok logind=$lg_ok)"; c=$C_YLW
   else
@@ -210,11 +221,16 @@ rollback() {
       echo "  · /etc/systemd/sleep.conf.d/hibernate.conf"
       echo "  · /etc/default/grub          (备份: $(ls /etc/default/grub.bak.* 2>/dev/null | tail -1 || echo 无))"
       echo "  · /etc/initramfs-tools/conf.d/resume"
+      echo "  · /etc/fstab                 (可能新增 swapfile 条目)"
+      echo "  · /swapfile.img              (脚本为休眠创建的 swap 文件, 可能不存在)"
       echo
       echo "回滚命令:"
       echo "  sudo rm -f /etc/systemd/sleep.conf.d/hibernate.conf"
       echo "  sudo cp /etc/default/grub.bak.* /etc/default/grub   # 取最新备份"
-      echo "  sudo update-grub && sudo update-initramfs -u"
+      echo "  sudo rm -f /etc/initramfs-tools/conf.d/resume"
+      echo "  sudo swapoff /swapfile.img && sudo rm -f /swapfile.img   # 如需彻底清理"
+      echo "  sudo sed -i '\\#^/swapfile.img #d' /etc/fstab            # 同步删掉 fstab 条目"
+      echo "  sudo update-grub && sudo update-initramfs -u -k all"
       ;;
     30)
       echo "  · /etc/wireplumber/wireplumber.conf.d/50-avs-da7219-profile.conf"

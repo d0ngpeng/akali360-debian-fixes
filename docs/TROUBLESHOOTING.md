@@ -78,81 +78,129 @@ wpctl status
 
 ## 20 · 休眠 / 风扇
 
-### 休眠时报 "Not enough free memory"，或写完镜像却黑屏假死
+### 休眠失败 / 合盖后风扇满速（本机的根本原因）
 
-> **先说结论（2026-11 实测）**：本机 2.9 G 的 swap LV **不可能**装下休眠镜像。
-> 镜像大小约等于 `AnonPages + Shmem`（正常使用约 3.7 G）。写盘阶段会失败，
-> 表现为屏幕黑掉后长时间假死、最后回滚；`journalctl` 里
-> `PM: Image loading done` 一次都不会出现。
->
-> 因此默认策略是**合盖走 S3 睡眠**（见 70 项）。只有在把 swap 扩到
-> 4 G 以上（建议 5 G）之后，才值得重新尝试休眠。
+本机有两个叠加的问题，缺一不可：
 
-**为什么不能用 swap 文件补**：休眠恢复时内核要**线性读取**镜像，
-swap 文件在 ext4 上必须物理连续。本机根分区碎片化严重，`fallocate` 出来的
-8 G 文件有 25 个 extent，`e4defrag` 后仍有 9 个，resume 必然失败。
-可行的路只有**离线缩小根 LV**、给 swap LV 扩容：
+1. **swap 装不下休眠镜像** —— 2.9 G 的 swap LV 小于镜像所需，写盘阶段失败，
+   黑屏假死，`PM: Image loading done` 一次都不出现。
+2. **S3 (`deep`) 在本机不可用** —— 内核进入 `PM: suspend entry (deep)` 后
+   **永远没有 `suspend exit`**，EC 没有真正断电，于是屏幕黑着、风扇满速转、
+   电池继续掉。这是 2026-11-22 那次合盖留下的现场。
+
+判定是不是 S3 挂死：
 
 ```bash
-# 必须在 U 盘启动的环境里做（根文件系统不能在线缩小）
-sudo vgchange -ay
-sudo e2fsck -f /dev/mapper/<vg>-root
-sudo resize2fs /dev/mapper/<vg>-root 44G      # 先把文件系统缩到目标大小
-sudo lvreduce -L 44G /dev/mapper/<vg>-root    # 再缩 LV
-sudo lvextend -l +100%FREE /dev/mapper/<vg>-swap_1
-# 保留原 UUID，避免改 resume= / fstab
-sudo mkswap -U "$(blkid -s UUID -o value /dev/mapper/<vg>-swap_1)" /dev/mapper/<vg>-swap_1
+sudo journalctl -b -1 -k | grep -E 'PM: suspend entry|PM: suspend exit'
+# 只有 entry、没有 exit = S3 挂死，不是"睡得好好的"
 ```
 
-> 操作前务必备份。缩小根分区有风险，脚本不会自动执行。
-> 扩容后按 `free -h` 确认 swap ≥ `AnonPages + Shmem`，再实测
-> `sudo systemctl hibernate` 并检查 `PM: Image loading done` 是否出现。
+所以合盖不能再走 S3，必须走**休眠（hibernate → 写盘 → 关机）**。
+
+### swap 文件为什么可以用（"必须物理连续"是错的）
+
+旧版文档说"swap 文件必须物理连续，否则 resume 必然失败"，这个结论是错的。
+内核在 `mm/swapfile.c` 里为 swap 文件建立了 **extent 表**
+（`swap_alloc_hibernation_slot()`），`swapdev_block()` 会把镜像的逻辑页
+映射成真实扇区；`kernel/power/swap.c` 按这张表逐 extent 读写，不要求连续。
+
+本机实测：`/swapfile.img` 6 G、**38 个 extent**、首块 `10547456`，
+`test_resume` 连续 4 次成功，真实休眠恢复也成功。
+
+单位说明（容易踩坑）：`resume_offset` 用的是 **4 KiB 页号**，
+正好等于 `filefrag -v` 输出的 `physical_offset`：
+
+```bash
+sudo filefrag -v /swapfile.img | sed -n '4p'
+#  0:        0..    2047:  10547456..  10549503:  2048: last,eof
+#                          ^^^^^^^^^ resume_offset 取这个
+```
+
+### 手工配置的三个要点
+
+脚本（`fixes/20-hibernate-fan.sh`）会自动完成，这里只记原因：
+
+- **swap 容量**：要 ≥ `max(image_size × 1.1, AnonPages + Shmem)`。
+  `image_size` 默认约为内存的 40%（本机 ≈ 3058 M），压缩后镜像通常只有几百 M，
+  但上限必须装得下。`/etc/fstab` 里给 swap 文件 `pri=100`，优先于 swap LV。
+- **两个 resume 参数**：内核命令行
+  `resume=UUID=<根文件系统 UUID> resume_offset=<首块>`；
+  initramfs 里 `RESUME=UUID=<根文件系统 UUID>`。
+  注意 `resume=` 指向的是**存放镜像的文件所在文件系统**，不是 swap LV。
+- **写入顺序**：`resume_offset` 必须**先**写好，再写 `resume=`。
+  因为 `resume_store()` 写完 `/sys/power/resume` 会立即调用 `software_resume()`。
+  Debian 的 initramfs `resume DEV OFFSET` 参数就是这个顺序。
+
+### 验证：不用断电的 test_resume
+
+```bash
+echo test_resume | sudo tee /sys/power/disk
+echo 1           | sudo tee /sys/power/pm_debug_messages   # 失败时打印原因
+echo disk        | sudo tee /sys/power/state               # 写盘 → 立即读回
+
+sudo journalctl -b -k | grep -E 'restored successfully|Timekeeping suspended'
+```
+
+本机约 17–20 秒一次。**先丢页缓存再测**：页缓存占满时，内核"预分配镜像内存"
+要现场回收，实测能从 8 秒膨胀到 60 秒以上（本机出现过 60.22 秒）。
+窗口越长，越容易被一个无关唤醒事件通过 `pm_wakeup_pending()` **静默中止** ——
+日志里只留下 `hibernation entry` 和 `hibernation exit`，没有报错。合盖场景下
+这就表现为"风扇一直转、机器像没睡"。
+
+脚本已针对这点加了两道保险：
+
+- `/usr/lib/systemd/system-sleep/50-akali-hibernate-prep`：
+  休眠前 `sync` + `drop_caches`（只丢干净页，不丢数据）。
+- `systemd-hibernate.service` 的 `OnFailure=akali-hibernate-retry.service`：
+  失败后重试一次，仍失败就 `poweroff`。宁可干净关机，也不留风扇长转。
+
+### 本次开机日志里的 `PM: Image not found (code -22)` 是正常的
+
+它说明 initramfs 的 `resume` 脚本**跑过了**：成功把 `UUID=` 解析成
+`254:0`，带着 `resume_offset` 去读镜像头，只是这次是冷启动、没有镜像。
+换句话说，恢复链路是通的。
+
+### 合盖后风扇仍在转 —— 按顺序排查
+
+```bash
+# 1. 合盖动作必须是 2 (休眠)，不是 1 (S3)
+for g in AC Battery; do
+  printf '  %s=%s\n' "$g" "$(kreadconfig6 --file powerdevilrc --group "$g" \
+    --group SuspendAndShutdown --key LidAction)"
+done
+grep HandleLidSwitch /etc/systemd/logind.conf.d/*.conf
+
+# 2. 上一次启动到底走到哪一步
+sudo journalctl -b -1 -k | grep -iE 'hibernation entry|hibernation exit|Image saving|Image loading|restored successfully|Wakeup pending'
+
+# 3. 运行时 resume 目标是否正确
+cat /sys/power/resume /sys/power/resume_offset    # 应为 254:0 与 10547456
+
+# 4. 手动测一次，看是否真的断电、风扇停转
+systemctl hibernate
+```
+
+判读：
+
+- 有 `hibernation entry`、没有 `Image saving` → 卡在预分配阶段，通常是 swap
+  不够或内存压力大，先 `sudo swapoff /swapfile.img && sudo swapon -a` 重置后重测。
+- 有 `Image saving`、没有 `restored successfully`，开机后是全新桌面 → 镜像写了
+  但恢复没读到，检查 `resume_offset` 是否与 `filefrag` 首块一致。
+- 两者都没有、机器黑屏亮着 → 合盖动作还是 S3，回第 1 步。
 
 ### 按电源键开机后没有恢复桌面，直接进了新桌面
 
 说明 resume 没生效。检查：
 
 ```bash
-grep resume /boot/grub/grub.cfg | head -3          # 内核参数 (需 root: sudo grep)
-cat /etc/initramfs-tools/conf.d/resume             # RESUME=UUID=...
-lsinitramfs /boot/initrd.img-$(uname -r) | grep resume   # initramfs 是否含 resume 脚本
-sudo swapoff -a && sudo swapon -a                  # 重置 swap (会清掉未恢复的镜像)
+sudo grep -m3 resume /boot/grub/grub.cfg            # 内核参数
+cat /etc/initramfs-tools/conf.d/resume              # RESUME=UUID=...
+sudo lsinitramfs /boot/initrd.img-$(uname -r) | grep -E 'bin/resume|local-premount/resume'
+sudo filefrag -v /swapfile.img | sed -n '4p'        # 首块 vs resume_offset
 ```
 
-若 `grub.cfg` 里没有 `resume=`：
-
-```bash
-sudo ./install.sh --only 20
-```
-
-### 休眠后风扇仍在转 / 机器没完全断电
-
-确认 shutdown 模式已生效：
-
-```bash
-systemd-analyze cat-config systemd/sleep.conf | grep -i hibernate
-cat /sys/power/disk
-```
-
-- `/sys/power/disk` 应列出 `shutdown`（方括号内是**默认**模式，但实际由 systemd 传参）
-- 若 `HibernateMode=shutdown` 未出现在 cat-config 输出里，检查文件是否写对：
-  `ls -l /etc/systemd/sleep.conf.d/hibernate.conf`
-
-systemd **< 256** 不支持 `HibernateMode=shutdown`。本机为 systemd 257，正常。
-
-### 合盖即睡眠、开盖即恢复（现在是默认行为）
-
-S3 深度睡眠走的是**不同代码路径**，不经过固件 S4。本机 `mem_sleep` 支持
-`[s2idle] deep`，且 `deep` 已选中：
-
-```bash
-cat /sys/power/mem_sleep     # s2idle [deep]
-systemctl suspend            # 手动测一次 S3
-```
-
-70 号修复默认就是：AC/电池合盖 → S3，低电量合盖 → 干净关机。
-历史上本机 S3 的 entry/exit 多次成功；如果某次 KDE 会话无法恢复，
-先用 `Ctrl+Alt+F3` 切 TTY 看是否只是图形栈问题，而不是内核没醒。
+`resume_offset` 与首块不一致是最常见的原因（swap 文件被重建、或根文件系统
+整理过块）。重跑 `sudo bash fixes/20-hibernate-fan.sh` 会自动修正，然后重启。
 
 ---
 
@@ -268,6 +316,33 @@ sudo mmc extcsd read /dev/mmcblk0 | grep -iE 'LIFE_TIME|PRE_EOL'
 
 ## 70 · 合盖 / 低电量
 
+### 默认行为：合盖 = 休眠，低电量 = 关机
+
+- AC / 电池合盖 → `LidAction=2`（休眠），logind 兜底 `HandleLidSwitch=hibernate`
+- LowBattery 合盖 → `LidAction=8`（关机）
+- UPower 7% → `CriticalPowerAction=PowerOff`
+
+为什么不是 S3：本机的 S3 (`deep`) 进入后不会退出（见 20 项），EC 不断电、
+风扇满速转。休眠会把内存写盘后**完全关机**，是唯一可控的路径。
+
+### 70 号脚本自己会判断休眠是否就绪
+
+`hibernate_ready()` 检查 swap 容量、`resume` / `resume_offset`、initramfs 配置。
+只要其中一项不满足，脚本就**退回 S3 并在结尾警告**，不会把合盖指向注定失败的
+休眠：
+
+```bash
+sudo bash fixes/70-sleep-safety.sh --dry-run   # 先看诊断里的"休眠可用性"
+sudo bash fixes/70-sleep-safety.sh
+```
+
+修复顺序必须是先 20 再 70：
+
+```bash
+sudo bash fixes/20-hibernate-fan.sh    # 先把休眠链路配好
+sudo bash fixes/70-sleep-safety.sh     # 再把合盖指向休眠
+```
+
 ### 合盖后机器没睡，几小时后电池耗尽关机
 
 判断是不是"只关屏"：
@@ -284,13 +359,6 @@ sudo journalctl -b -1 | grep -E 'PM: suspend entry|PM: hibernation entry|PM: Ima
 #    什么都没有 = 根本没睡, 是硬断电
 ```
 
-修复：
-
-```bash
-sudo bash fixes/70-sleep-safety.sh --dry-run
-sudo bash fixes/70-sleep-safety.sh
-```
-
 ### 低电量阈值怎么定的
 
 - `PercentageLow=20`：Plasma 切到"低电量"配置 → 此时合盖会**关机**
@@ -301,22 +369,23 @@ sudo bash fixes/70-sleep-safety.sh
 
 ### 合盖后黑屏很久、按电源键才回来
 
-这是**休眠失败**的典型表现（不是 S3）。确认日志里是否有
-`PM: hibernation: hibernation entry` 却没有 `PM: Image loading done`：
+优先看是不是**休眠被唤醒事件中止**：日志里有 `PM: hibernation: hibernation entry`
+却没有 `PM: hibernation: hibernation exit` 之后的 `restored successfully`，
+或者干脆只有 `hibernation entry` + `hibernation exit` 一对、没有任何镜像读写记录。
 
 ```bash
-sudo journalctl -b -1 | grep -iE 'hibernation|Image loading|PM: suspend'
-sudo grep -c 'PM: Image loading done' /var/log/syslog 2>/dev/null || true
+sudo journalctl -b -1 -k | grep -iE 'hibernation|Image saving|Image loading|Wakeup pending'
 ```
 
-本机 swap 2.9 G 小于 `AnonPages + Shmem`（约 3.7 G），休眠镜像写不下。
-把任何动作指回 hibernate 都会复现黑屏假死：
+常见原因与对策：
 
-```bash
-# 确认没有残留的 hibernate 配置
-grep -rH 'hibernate' /etc/systemd/logind.conf.d/ /etc/systemd/sleep.conf.d/ 2>/dev/null
-grep -E '^CriticalPowerAction=' /etc/UPower/UPower.conf
-```
+- 内存压力大 → 预分配耗时长，窗口变宽。脚本的 `50-akali-hibernate-prep`
+  会在睡前丢页缓存，手动测时也可先 `sync; echo 1 | sudo tee /proc/sys/vm/drop_caches`。
+- 某个设备频繁上报唤醒事件 → 看 `/sys/kernel/debug/wakeup_sources` 里
+  `event_count` / `wakeup_count` 异常增大的项，必要时临时
+  `echo disabled > /sys/.../power/wakeup`。
+- 无论什么原因，`OnFailure` 兜底会重试一次、仍失败就干净断电，
+  不会留下风扇长转。
 
 ### 想彻底恢复原状
 
