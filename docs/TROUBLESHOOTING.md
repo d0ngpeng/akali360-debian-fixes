@@ -21,14 +21,31 @@ dmesg | grep -iE 'error|fail|avs|hda'    # 内核相关消息
 
 ### 内核升级后扬声器又没声了
 
-外部模块绑定 vermagic，`linux-image` 更新后必须重新构建：
+外部模块绑定 vermagic，`linux-image` 更新后必须为新内核重建。正常情况下不用管：
+`fixes/10-avs-sound.sh` 会安装 `/etc/kernel/postinst.d/zz-akali-avs-max98357a`，
+每次内核安装后自动重建（调用的自包含副本在 `/usr/local/lib/akali360-fixes/`，
+不依赖仓库所在磁盘是否挂载）。
+
+先确认钩子有没有跑成功：
 
 ```bash
-sudo ./install.sh --only 10
+sudo journalctl -k -b 0 | grep -i 'akali-avs\|max98357'
+ls /lib/modules/$(uname -r)/kernel/sound/soc/intel/avs/boards/
 ```
 
-脚本是幂等的：若已安装模块的 vermagic 与当前内核匹配，会跳过源码下载（165 MB）与编译，
-只做自动加载配置和验证；确实需要重建时用 `sudo bash fixes/10-avs-sound.sh --force`。
+若缺模块，最常见原因是升级时还没装 `linux-headers-$(uname -r)` 或当时没网。
+补装后手动补建（`--kernel` 可以指定任意内核，不必重启）：
+
+```bash
+sudo /usr/local/lib/akali360-fixes/fixes/10-avs-sound.sh --kernel "$(uname -r)"
+```
+
+仍无声时检查默认输出设备——本机有三块“内置音频”，选错会静音：
+
+```bash
+pactl get-default-sink      # 应为 alsa_output.platform-avs_max98357a...
+wpctl status | sed -n '/Sinks:/,/Sources:/p'
+```
 
 判断当前状态：
 

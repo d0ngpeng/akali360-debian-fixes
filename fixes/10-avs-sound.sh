@@ -27,29 +27,44 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 MOD_NAME="snd-soc-avs-max98357a"
 PLATFORM_ALIAS="platform:avs_max98357a"
-MOD_PATH="/lib/modules/$KVER/kernel/sound/soc/intel/avs/boards/$MOD_NAME.ko"
 LOAD_CONF="/etc/modules-load.d/avs-max98357a.conf"
+# 内核升级钩子用的自包含副本 (仓库可能挂在移动盘上, 升级时不一定在线)
+SELF_LIB="/usr/local/lib/akali360-fixes"
+KERNEL_HOOK="/etc/kernel/postinst.d/zz-akali-avs-max98357a"
 
 usage() {
   cat <<EOF
-用法: sudo $0 [--dry-run] [--force]
+用法: sudo $0 [--dry-run] [--force] [--kernel <版本>]
 
-  --dry-run   只打印将要执行的操作, 不改动系统
-  --force     即使模块已存在也重新构建
-  -h, --help  显示本帮助
+  --dry-run        只打印将要执行的操作, 不改动系统
+  --force          即使模块已存在也重新构建
+  --kernel <版本>  为指定内核构建 (默认当前运行的内核);
+                   由内核升级钩子调用, 不会尝试加载模块
+  -h, --help       显示本帮助
 EOF
 }
 
 FORCE=0
+KVER_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --force)   FORCE=1 ;;
+    --kernel)
+      [ $# -ge 2 ] || { usage >&2; exit 2; }
+      KVER_ARG="$2"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
   shift
 done
+
+IS_RUNNING_KERNEL=1
+if [ -n "$KVER_ARG" ]; then
+  KVER="$KVER_ARG"
+  IS_RUNNING_KERNEL=0
+fi
+MOD_PATH="/lib/modules/$KVER/kernel/sound/soc/intel/avs/boards/$MOD_NAME.ko"
 
 require_root
 
@@ -129,7 +144,7 @@ if FOUND=$(find_source); then
   ok "找到已安装源码包: $(basename "$SRC_TAR")"
 fi
 
-if [ -z "$SRC_TAR" ] && ! is_dry_run; then
+if [ -z "$SRC_TAR" ] && ! is_dry_run && [ "$SKIP_BUILD" -eq 0 ]; then
   log "未找到源码, 尝试用 apt 下载 (匹配当前内核系列)"
   PKG="linux-source-$KMAJOR"
   if apt-cache show "$PKG" >/dev/null 2>&1; then
@@ -259,7 +274,9 @@ write_file "$LOAD_CONF" <<EOF
 $MOD_NAME
 EOF
 
-if is_dry_run; then
+if [ "$IS_RUNNING_KERNEL" -eq 0 ]; then
+  log "为内核 $KVER 构建, 跳过加载 (该内核未运行)"
+elif is_dry_run; then
   log "[dry-run] 将执行: modprobe $MOD_NAME"
 else
   # 若声卡尚未注册则加载
@@ -267,6 +284,66 @@ else
     modprobe "$MOD_NAME" || die "modprobe 失败"
     sleep 1
   fi
+fi
+
+# ---------------------------------------------------------------- 内核升级钩子
+step "安装内核升级钩子"
+
+# 每次内核升级都要重编: 不装钩子的话, 升级后扬声器会静默消失
+if is_dry_run; then
+  log "[dry-run] 将安装自包含副本到 $SELF_LIB/{fixes,lib}"
+  log "[dry-run] 将写入 $KERNEL_HOOK"
+else
+  mkdir -p "$SELF_LIB/fixes" "$SELF_LIB/lib" "$(dirname "$KERNEL_HOOK")"
+  # 已经是从自包含副本运行时, 源与目标是同一个文件, install 会报错
+  for f in lib/common.sh fixes/10-avs-sound.sh; do
+    src="$SCRIPT_DIR/$f"; dst="$SELF_LIB/$f"
+    if [ "$(readlink -f "$src")" = "$(readlink -f "$dst")" ]; then
+      continue
+    fi
+    install -m 0755 "$src" "$dst"
+  done
+  ok "自包含副本: $SELF_LIB"
+
+  write_file "$KERNEL_HOOK" <<'HOOK'
+#!/bin/sh
+# 内核升级后自动重建 AVS MAX98357A 外部模块 (akali360-debian-fixes #10)
+#
+# Debian 内核没编 CONFIG_SND_SOC_INTEL_AVS_MACH_MAX98357A, 扬声器靠外部模块。
+# 不重建的话, 升级内核后声卡会静默消失 —— 这里在每次内核安装后补上。
+# 任何失败都只记日志, 绝不影响内核安装本身。
+set -u
+KVER="${1:-}"
+[ -n "$KVER" ] || exit 0
+
+CONF="/boot/config-$KVER"
+[ -f "$CONF" ] || exit 0
+
+# 内核已自带该驱动 → 无需外部模块
+if grep -q '^CONFIG_SND_SOC_INTEL_AVS_MACH_MAX98357A=[my]' "$CONF"; then
+  exit 0
+fi
+# AVS 核心都没有 → 本修复不适用
+if ! grep -q '^CONFIG_SND_SOC_INTEL_AVS=[my]' "$CONF"; then
+  exit 0
+fi
+
+MOD="/lib/modules/$KVER/kernel/sound/soc/intel/avs/boards/snd-soc-avs-max98357a.ko"
+[ -f "$MOD" ] && exit 0
+
+SCRIPT="/usr/local/lib/akali360-fixes/fixes/10-avs-sound.sh"
+if [ ! -x "$SCRIPT" ]; then
+  echo "akali-avs: 找不到 $SCRIPT, 跳过 (内核 $KVER 上扬声器可能无声)" >&2
+  exit 0
+fi
+
+echo "akali-avs: 为新内核 $KVER 重建 MAX98357A 扬声器模块" >&2
+"$SCRIPT" --kernel "$KVER" >/dev/null 2>&1 \
+  || echo "akali-avs: 重建失败 (可能缺 linux-headers-$KVER 或网络)。内核 $KVER 上扬声器将无声; 补装后手动执行: sudo $SCRIPT --kernel $KVER" >&2
+exit 0
+HOOK
+  chmod 0755 "$KERNEL_HOOK"
+  ok "已安装 $KERNEL_HOOK"
 fi
 
 # ---------------------------------------------------------------- 验证
@@ -285,21 +362,29 @@ chk() { # chk <描述> <命令...>
 }
 
 chk "模块文件存在"           test -f "$MOD_PATH"
-chk "modinfo 解析正常"       modinfo "$MOD_NAME"
-chk "已注册 MAX98357A 声卡"  grep -q "MAX98357A" /proc/asound/cards
+chk "modinfo 解析正常"       modinfo -F vermagic "$MOD_PATH"
 chk "自动加载配置存在"       test -f "$LOAD_CONF"
+chk "内核升级钩子可执行"     test -x "$KERNEL_HOOK"
+chk "自包含副本已安装"       test -x "$SELF_LIB/fixes/10-avs-sound.sh"
+if [ "$IS_RUNNING_KERNEL" -eq 1 ]; then
+  chk "已注册 MAX98357A 声卡"  grep -q "MAX98357A" /proc/asound/cards
+fi
 # 注意: 这里不能写成 "chk ... lsmod | grep -q" —— 管道会落到 chk 外面,
 #       且 pipefail 下 grep -q 提前退出会让整条管道返回 141 而终止脚本。
 #       改用 sysfs 目录判断模块是否加载 (名字里的 - 在 sysfs 中是 _)。
-chk "模块当前已加载"         test -d "/sys/module/${MOD_NAME//-/_}"
-chk "平台别名已匹配"         grep -q "$PLATFORM_ALIAS" /sys/bus/platform/devices/*/modalias 2>/dev/null
+if [ "$IS_RUNNING_KERNEL" -eq 1 ]; then
+  chk "模块当前已加载"       test -d "/sys/module/${MOD_NAME//-/_}"
+  chk "平台别名已匹配"       grep -q "$PLATFORM_ALIAS" /sys/bus/platform/devices/*/modalias 2>/dev/null
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then
   ok "全部 $PASS 项通过"
   echo
-  echo "当前声卡列表:"
-  sed 's/^/    /' /proc/asound/cards
+  if [ "$IS_RUNNING_KERNEL" -eq 1 ]; then
+    echo "当前声卡列表:"
+    sed 's/^/    /' /proc/asound/cards
+  fi
   echo
   log "提示: 若声卡已出现但仍无声, 检查 PipeWire 默认输出设备:"
   echo "      pactl info | grep 'Default Sink'"

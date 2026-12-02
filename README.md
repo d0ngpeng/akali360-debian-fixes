@@ -73,10 +73,19 @@ Akali360 的扬声器走 **AVS DSP + MAX98357A I²S 功放**，缺这个 board d
 `/lib/modules/$(uname -r)/.../avs/boards/`，再用 `modules-load.d` 保证开机自动加载。
 构建时自动探测已安装的 `linux-source-*`，没有就 `apt-get download`。
 
-> ⚠️ **内核升级后需重跑**：外部模块绑定 vermagic，`linux-image` 更新后必须重新执行
-> `sudo ./install.sh --only 10`，否则新内核下模块失效、扬声器再次无声。
-> 该脚本是幂等的——vermagic 已匹配时自动跳过下载与编译；
-> `sudo bash fixes/10-avs-sound.sh --force` 可强制重建。
+**内核升级自动重建**：外部模块绑定 vermagic，`linux-image` 一更新就会失效。
+脚本会装一个 `/etc/kernel/postinst.d/zz-akali-avs-max98357a` 钩子，每次内核安装后
+自动为新内核重编模块（约 30 秒；失败只记日志，不影响内核安装）。
+钩子调用的是 `/usr/local/lib/akali360-fixes/` 下的自包含副本——仓库放在移动盘上
+也没关系，升级内核时不需要它在线。
+
+脚本幂等：vermagic 已匹配时跳过下载（165 MB）与编译；
+`sudo bash fixes/10-avs-sound.sh --force` 可强制重建。
+若某次自动重建失败（例如当时缺 `linux-headers-<ver>`），补装后手动执行：
+
+```bash
+sudo /usr/local/lib/akali360-fixes/fixes/10-avs-sound.sh --kernel "$(uname -r)"
+```
 
 ### 20 · 休眠死机 + 风扇狂转（**本仓库的核心修复**）
 
@@ -301,7 +310,7 @@ sudo ./install.sh --rollback 20    # 查看某项改动了哪些文件及回滚�
 
 | 编号 | 改动的文件 |
 |---|---|
-| 10 | `/lib/modules/<ver>/.../snd-soc-avs-max98357a.ko`、`/etc/modules-load.d/avs-max98357a.conf` |
+| 10 | `/lib/modules/<ver>/.../snd-soc-avs-max98357a.ko`、`/etc/modules-load.d/avs-max98357a.conf`、`/etc/kernel/postinst.d/zz-akali-avs-max98357a`、`/usr/local/lib/akali360-fixes/` |
 | 20 | `/etc/systemd/sleep.conf.d/hibernate.conf`、`/etc/default/grub`、`/etc/initramfs-tools/conf.d/resume`、`/etc/fstab`（可能）、`/swapfile.img`（可能新建）、`/usr/lib/systemd/system-sleep/50-akali-hibernate-prep`、`/usr/local/sbin/akali-hibernate-retry`、`/etc/systemd/system/systemd-hibernate.service.d/50-akali-retry.conf` |
 | 30 | `/etc/wireplumber/wireplumber.conf.d/50-avs-da7219-profile.conf` |
 | 40 | `/etc/fstab` |
@@ -331,7 +340,8 @@ sudo ./install.sh --rollback 20    # 查看某项改动了哪些文件及回滚�
 - 合盖后机器没睡 / 电池被耗光 → `sudo bash fixes/20-hibernate-fan.sh && sudo bash fixes/70-sleep-safety.sh`（合盖走休眠）
 - 休眠黑屏假死 / 风扇不停 → 先看 swap 是否放得下镜像，见 [20 章节](docs/TROUBLESHOOTING.md#20--休眠--风扇狂转)
 - 重启后没有自动恢复会话 → 检查 `cat /sys/power/resume /sys/power/resume_offset` 与 `resume_offset` 是否过期
-- 内核升级后扬声器又没声了 → `sudo ./install.sh --only 10`
+- 内核升级后扬声器又没声了 → 先看钩子有没有跑成功（`journalctl -k -b 0 | grep akali-avs`），
+  再手动 `sudo /usr/local/lib/akali360-fixes/fixes/10-avs-sound.sh --kernel "$(uname -r)"`
 - HDMI 音频异常 → 缺 `hda-8086280b-tplg.bin`，但驱动有内置 fallback，通常无需处理
 
 ---

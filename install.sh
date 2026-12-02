@@ -211,9 +211,13 @@ rollback() {
     10)
       echo "  · /lib/modules/$(uname -r)/kernel/sound/soc/intel/avs/boards/snd-soc-avs-max98357a.ko"
       echo "  · /etc/modules-load.d/avs-max98357a.conf"
+      echo "  · /etc/kernel/postinst.d/zz-akali-avs-max98357a"
+      echo "  · /usr/local/lib/akali360-fixes/"
       echo
       echo "回滚命令:"
       echo "  sudo rm -f /etc/modules-load.d/avs-max98357a.conf"
+      echo "  sudo rm -f /etc/kernel/postinst.d/zz-akali-avs-max98357a"
+      echo "  sudo rm -rf /usr/local/lib/akali360-fixes"
       echo "  sudo rm -f /lib/modules/\$(uname -r)/kernel/sound/soc/intel/avs/boards/snd-soc-avs-max98357a.ko"
       echo "  sudo depmod -a"
       ;;
